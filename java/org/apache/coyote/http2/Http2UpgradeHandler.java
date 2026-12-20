@@ -1363,7 +1363,7 @@ class Http2UpgradeHandler extends AbstractStream implements InternalHttpUpgradeH
     }
 
 
-    private void close() {
+    void close() {
         ConnectionState previous = connectionState.getAndSet(ConnectionState.CLOSED);
         if (previous == ConnectionState.CLOSED) {
             // Already closed
@@ -2154,6 +2154,38 @@ class Http2UpgradeHandler extends AbstractStream implements InternalHttpUpgradeH
                  * connection.
                  */
                 throw new IllegalStateException(e);
+            }
+        }
+    }
+
+
+    /*
+     * Removes a stream that will not write any more data from the backlog along with its outstanding allocation
+     * request. Any allocation that was made to the stream but not used is cleared and returned so the caller can return
+     * it to the connection window. Without this, window granted later by the client is allocated to the dead stream.
+     */
+    int removeFromBackLog(Stream stream) {
+        // Same lock order as reserveWindowSize()
+        synchronized (stream) {
+            synchronized (this) {
+                if (backLogStreams.remove(stream)) {
+                    backLogSize -= stream.getConnectionAllocationRequested();
+                    stream.setConnectionAllocationRequested(0);
+                    /*
+                     * Children of the stream that are in the backlog are reached via the priority tree. Keep the
+                     * stream in the backlog as a parent (with no allocation request of its own) so they can still be
+                     * allocated to.
+                     */
+                    for (AbstractStream child : stream.getChildStreams()) {
+                        if (backLogStreams.contains(child)) {
+                            backLogStreams.add(stream);
+                            break;
+                        }
+                    }
+                }
+                int made = stream.getConnectionAllocationMade();
+                stream.setConnectionAllocationMade(0);
+                return made;
             }
         }
     }
