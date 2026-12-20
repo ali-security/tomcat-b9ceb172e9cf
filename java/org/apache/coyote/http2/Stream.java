@@ -27,6 +27,7 @@ import java.util.HashSet;
 import java.util.Locale;
 import java.util.Map;
 import java.util.Set;
+import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.function.Supplier;
 
 import org.apache.coyote.ActionCode;
@@ -86,6 +87,13 @@ class Stream extends AbstractNonZeroStream implements HeaderEmitter {
     private final StreamInputBuffer inputBuffer;
     private final StreamOutputBuffer streamOutputBuffer = new StreamOutputBuffer();
     private final Http2OutputBuffer http2OutputBuffer = new Http2OutputBuffer(coyoteResponse, streamOutputBuffer);
+    /*
+     * Protect against mis-counting of active streams. The count of active
+     * streams is used to enforce the maximum concurrent streams limit so a
+     * stream must be added to, and removed from, that count no more than once.
+     */
+    private final AtomicBoolean addedToActiveCount = new AtomicBoolean(false);
+    private final AtomicBoolean removedFromActiveCount = new AtomicBoolean(false);
 
     // State machine would be too much overhead
     private int headerState = HEADER_STATE_START;
@@ -828,6 +836,41 @@ class Stream extends AbstractNonZeroStream implements HeaderEmitter {
             }
         }
         return result;
+    }
+
+
+    final void incrementActiveRemoteStreamCount() {
+        /*
+         * Protect against mis-counting of active streams. This method may be called more than once for a single stream
+         * (e.g. when trailer headers are received) but make sure each stream is only added to the active count exactly
+         * once.
+         */
+        if (addedToActiveCount.compareAndSet(false, true)) {
+            handler.activeRemoteStreamCount.incrementAndGet();
+        }
+    }
+
+
+    /*
+     * Used when the stream has already been included in the count of active streams before the Stream instance was
+     * available (a pushed stream).
+     */
+    final void markAddedToActiveRemoteStreamCount() {
+        addedToActiveCount.set(true);
+    }
+
+
+    final int decrementAndGetActiveRemoteStreamCount() {
+        /*
+         * Protect against mis-counting of active streams. This method should only be called once per stream but since
+         * the count of active streams is used to enforce the maximum concurrent streams limit, make sure each stream is
+         * only removed from the active count exactly once and only if it was added to that count in the first place.
+         */
+        if (addedToActiveCount.get() && removedFromActiveCount.compareAndSet(false, true)) {
+            return handler.activeRemoteStreamCount.decrementAndGet();
+        } else {
+            return handler.activeRemoteStreamCount.get();
+        }
     }
 
 
