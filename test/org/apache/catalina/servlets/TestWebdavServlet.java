@@ -17,7 +17,11 @@
 package org.apache.catalina.servlets;
 
 import java.io.File;
+import java.io.FileOutputStream;
 import java.io.IOException;
+import java.lang.reflect.Method;
+import java.nio.charset.StandardCharsets;
+import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
 
@@ -173,6 +177,55 @@ public class TestWebdavServlet extends TomcatBaseTest {
             Map<String, List<String>> resHead) throws IOException {
         out.recycle();
         return TomcatBaseTest.getUrl(path, out, resHead);
+    }
+
+
+    /*
+     * COPY / MOVE must not copy WEB-INF / META-INF to a location where they
+     * are externally accessible.
+     */
+    @Test
+    public void testCopySkipsSpecialPaths() throws Exception {
+        Tomcat tomcat = getTomcatInstance();
+
+        File appDir = new File(getTemporaryDirectory(), "webdav-copy-special");
+        addDeleteOnTearDown(appDir);
+        File webInf = new File(appDir, "WEB-INF");
+        Assert.assertTrue(webInf.mkdirs());
+        try (FileOutputStream fos = new FileOutputStream(new File(webInf, "secret.txt"))) {
+            fos.write("secret".getBytes(StandardCharsets.ISO_8859_1));
+        }
+        try (FileOutputStream fos = new FileOutputStream(new File(appDir, "public.txt"))) {
+            fos.write("public".getBytes(StandardCharsets.ISO_8859_1));
+        }
+
+        Context ctxt = tomcat.addContext("", appDir.getAbsolutePath());
+        WebdavServlet servlet = new WebdavServlet();
+        Wrapper webdav = Tomcat.addServlet(ctxt, "webdav", servlet);
+        webdav.addInitParameter("readonly", "false");
+        webdav.setLoadOnStartup(1);
+        ctxt.addServletMappingDecoded("/*", "webdav");
+
+        tomcat.start();
+
+        Method copy = WebdavServlet.class.getDeclaredMethod("copyResource", Map.class, String.class, String.class);
+        copy.setAccessible(true);
+
+        Map<String,Integer> errorList = new HashMap<>();
+        Object result = copy.invoke(servlet, errorList, "/WEB-INF", "/leaked-web-inf");
+        Assert.assertEquals(Boolean.TRUE, result);
+        Assert.assertTrue(errorList.isEmpty());
+        Assert.assertFalse(new File(appDir, "leaked-web-inf").exists());
+
+        result = copy.invoke(servlet, errorList, "/META-INF", "/leaked-meta-inf");
+        Assert.assertEquals(Boolean.TRUE, result);
+        Assert.assertFalse(new File(appDir, "leaked-meta-inf").exists());
+
+        // Non-special paths are still copied
+        result = copy.invoke(servlet, errorList, "/public.txt", "/public-copy.txt");
+        Assert.assertEquals(Boolean.TRUE, result);
+        Assert.assertTrue(errorList.isEmpty());
+        Assert.assertTrue(new File(appDir, "public-copy.txt").isFile());
     }
 
 
